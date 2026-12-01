@@ -33,6 +33,7 @@ below.
 | `wasm/renut_hlsl.*`, `wasm/uam.*` | Rebuilt from tekken6-nx's translator and uam (Emscripten 6.0.11); `wasm/src/translator/container_0e.h` stands in for Kameo's header (Tekken's containers are all the standard form), and the front end sets no user clip plane, as tekken6-nx's translator has none |
 | `py/` | tekken6-nx's shader passes (`tools/sync_from_base.py --base <tekken6-nx>`) |
 | `index.html` | The forwarder notice: a Sphaira forwarder with a 39-bit address space, started from its icon for the four CPU cores |
+| `worker.js`, `lib/pool.js` | Computers with less memory: one GLSL worker (about 0.5 GB each) per 2 GB of the device's memory, at most 4 (the base starts one per GB, at most 8). A worker that dies mid-build ("Uncaught #<ExitStatus>") no longer ends it: its jobs go to the others, and with none left a new one starts; a job that was running on 3 workers that died counts as a failed shader. The same for the uam workers |
 
 ## Making a release
 

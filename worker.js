@@ -76,23 +76,45 @@ function gameFiles(entries) {
   }));
 }
 
-// count Web Workers of a script, each started and ready, as lib/pool.js takes them
-function startWorkers(script, count) {
-  return Promise.all(Array.from({ length: count }, () => new Promise((resolve, reject) => {
+// One Web Worker of a script, started and ready, as lib/pool.js takes it. 2026-12-01: an uncaught error in it after it
+// is ready goes to onError (lib/pool.js drops the worker and moves its jobs) instead of ending the whole build.
+function startWorker(script) {
+  return new Promise((resolve, reject) => {
     const w = new Worker(script, { type: 'module' });
-    w.onerror = (e) => reject(new Error(`${script}: ${e.message}`));
+    let ready = false, onError = null;
+    w.addEventListener('error', (e) => {
+      e.preventDefault();
+      const why = e.message || 'uncaught error';
+      if (!ready) { w.terminate(); reject(new Error(`${script}: ${why}`)); } else onError?.(why);
+    });
     w.addEventListener('message', ({ data }) => {
-      if (data.ready) resolve({ w, version: data.version, zxcVersion: data.zxcVersion, post: (m, t) => w.postMessage(m, t),
-                                onMessage: (cb) => w.addEventListener('message', ({ data: d }) => cb(d)) });
+      if (!data.ready) return;
+      ready = true;
+      resolve({ w, version: data.version, zxcVersion: data.zxcVersion, post: (m, t) => w.postMessage(m, t),
+                onMessage: (cb) => w.addEventListener('message', ({ data: d }) => cb(d)),
+                onError: (cb) => { onError = cb; }, terminate: () => w.terminate() });
     }, { once: true });
-  })));
+  });
 }
 
-// One kind of worker as lib/install.js takes it: { run, version, stop() }.
-async function tool(script, count, wrap) {
+// count workers of a script. 2026-12-01: those that fail to start (short of memory) are left out; it fails only when
+// none starts.
+async function startWorkers(script, count) {
+  const started = await Promise.allSettled(Array.from({ length: count }, () => startWorker(script)));
+  const workers = started.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  if (!workers.length) throw started[0].reason;
+  return workers;
+}
+
+// One kind of worker as lib/install.js takes it: { run, version, stop() }. resilient: the jobs can be sent again (no
+// transferred buffers), so a worker that dies is replaced as lib/pool.js says.
+async function tool(script, count, wrap, resilient = false) {
   const workers = await startWorkers(script, count);
-  return { run: wrap(workerPool(workers)), version: workers[0].version, zxcVersion: workers[0].zxcVersion,
-           stop: () => workers.forEach((x) => x.w.terminate()) };
+  const all = [...workers];
+  const spawn = resilient ? () => startWorker(script).then((w) => { all.push(w); return w; }) : undefined;
+  const onLost = (m) => console.warn(`${script}: ${m}`);
+  return { run: wrap(workerPool(workers, { spawn, onLost })), version: workers[0].version,
+           zxcVersion: workers[0].zxcVersion, stop: () => all.forEach((x) => x.w.terminate()) };
 }
 
 self.onmessage = async ({ data }) => {
@@ -101,17 +123,19 @@ self.onmessage = async ({ data }) => {
     const [game, manifest] = (await Promise.all([fetchBytes('./game.json'), fetchBytes('./release/manifest.json')]))
       .map((b) => JSON.parse(new TextDecoder().decode(b)));
     const cores = Math.max(1, Math.min(16, (navigator.hardwareConcurrency || 4) - 1));
-    // A GLSL worker (Pyodide, numpy, DXC) holds about 0.5 GB: at most 8, fewer on a device with less memory
-    // (navigator.deviceMemory, in GB, Chromium only). uam and LZ4 workers are small: one per core.
-    const glslThreads = Math.max(1, Math.min(cores, 8, navigator.deviceMemory || 8));
+    // A GLSL worker (Pyodide, numpy, DXC) holds about 0.5 GB. 2026-12-01: one per 2 GB of the device's memory, at
+    // most 4 (navigator.deviceMemory, in GB, Chromium only; 4 GB assumed elsewhere). One per GB, at most 8, took about
+    // 4 GB on an 8 GB computer, and with the browser and the system around it some computers ran out ("Uncaught
+    // #<ExitStatus>" from glsl_worker.js). uam and LZ4 workers are small: one per core.
+    const glslThreads = Math.max(1, Math.min(cores, 4, Math.floor((navigator.deviceMemory || 4) / 2)));
     const tools = {
       cores,
       glslThreads,
       translator: game.shaders ? await createRenutHlslModule(quiet()) : null,
       lzx: game.shaders ? await createLzxModule(quiet()) : null,
       xexp: game.shaders && game.update ? await createXexpModule(quiet()) : null,  // the title update's patch
-      startGlsl: (n) => tool('./glsl_worker.js', n, glslMaker),
-      startUam: (n) => tool('./uam_worker.js', n, uamCompile),
+      startGlsl: (n) => tool('./glsl_worker.js', n, glslMaker, true),
+      startUam: (n) => tool('./uam_worker.js', n, uamCompile, true),
       // 2026-11-23: LZ4 and ZXC (pack_worker.js, lib/lz4b.js CODECS), and the re-encodes' decoders (lib/media.js)
       startPack: (n) => tool('./pack_worker.js', n, (pool) => (bytes, codec) =>
         pool.run({ bytes, codec, level: CODECS[codec].level, block: CODECS[codec].block }, [bytes.buffer]).then((r) => r.bytes)),
